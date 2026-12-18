@@ -1,6 +1,7 @@
 from shared import TOTAL_RAYS, get_aai_env
 import numpy as np
 import os
+import pytest
 import time
 from animalai.raycastparser import RayCastObjects, RayCastParser
 from mlagents_envs.base_env import ActionTuple
@@ -20,6 +21,19 @@ CONFIG = os.path.join(".", "testConfigs", "testMultiAgent.yml")
 ROW_ORDER_CONFIG = os.path.join(".", "testConfigs", "testAgentRowOrder.yml")
 TEAMS_CONFIG = os.path.join(".", "testConfigs", "testAgentTeams.yml")
 END_AGENT_CONFIG = os.path.join(".", "testConfigs", "testMultiAgentEndAgent.yml")
+FINISHED_AGENTS_CONFIGS = {
+    "vanish": os.path.join(".", "testConfigs", "testFinishedAgentsVanish.yml"),
+    "freeze": os.path.join(".", "testConfigs", "testFinishedAgentsFreeze.yml"),
+}
+
+# Where camera frames are saved for inspection
+SCREENSHOT_DIR = "multi_agent_watch"
+
+# Agent 0's body covers the centre of agent 1's view. The centre's mean colour change (colours are in
+# [0, 1]) is about 0.25 when agent 0 vanishes and about 0.001 when it stays.
+VIEW_CENTRE_HALF_WIDTH = 6
+VANISHED_MIN_CENTRE_CHANGE = 0.1
+FROZEN_MAX_CENTRE_CHANGE = 0.03
 
 # Spawn points (x, z) from the config. Agent 0 faces +x, agent 1 faces -x, so they face each other.
 AGENT_0_SPAWN = np.array([10.0, 20.0])
@@ -44,7 +58,7 @@ NOTHING = [0, 0]
 
 def _save_camera_views(env, steps) -> None:
     """Saves each agent's camera observation as a PNG, so what every agent sees can be inspected."""
-    dump_dir = "multi_agent_watch"
+    dump_dir = SCREENSHOT_DIR
     os.makedirs(dump_dir, exist_ok=True)
     for k, obs in enumerate(env.get_obs_dicts(steps.obs)):
         frame = obs["camera"]
@@ -216,13 +230,13 @@ def test_episode_end_agent_index_ends_the_episode_only_when_that_agent_finishes(
                 break
         assert rewards[0] > 0.5, f"Agent 0 didn't collect its goal within {MAX_STEPS} steps"
 
-        # 2. Agent 0 is frozen while it waits: it is told to drive forwards but stays where it is
-        frozen_at = _horizontal_positions(env, dec)[0]
+        # 2. Agent 0 can no longer move while it waits: it is told to drive forwards but stays where it is
+        finished_at = _horizontal_positions(env, dec)[0]
         for _ in range(10):
             step([FORWARDS, NOTHING])
             assert len(term) == 0, "The episode ended before agent 1 finished"
-        agent_0_moved = np.linalg.norm(_horizontal_positions(env, dec)[0] - frozen_at)
-        assert agent_0_moved < 0.1, f"Agent 0 should be frozen after finishing but moved {agent_0_moved}m"
+        agent_0_moved = np.linalg.norm(_horizontal_positions(env, dec)[0] - finished_at)
+        assert agent_0_moved < 0.1, f"Agent 0 should not move after finishing but moved {agent_0_moved}m"
 
         # 3. Agent 1 reverses into its goal, which ends the episode for both agents in the same step
         for _ in range(MAX_STEPS):
@@ -230,5 +244,96 @@ def test_episode_end_agent_index_ends_the_episode_only_when_that_agent_finishes(
             if len(term) > 0:
                 break
         assert len(term) == 2, f"Both agents' episodes should end when agent 1 finishes, but {len(term)} ended"
+    finally:
+        env.close()
+
+
+def _camera_image(obs: dict) -> np.ndarray:
+    """An agent's camera observation as an (H, W, C) image with values in [0, 1]."""
+    return np.transpose(obs["camera"], (1, 2, 0))
+
+
+def _save_image(image: np.ndarray, name: str) -> None:
+    os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+    path = os.path.join(SCREENSHOT_DIR, name)
+    Image.fromarray(np.array(image * 255, dtype=np.uint8)).save(path)
+    print(f"Saved {path}")
+
+
+def _centre_change(before: np.ndarray, after: np.ndarray) -> float:
+    """The mean colour change between two images over a small square at their centre."""
+    row, column = before.shape[0] // 2, before.shape[1] // 2
+    centre = (
+        slice(row - VIEW_CENTRE_HALF_WIDTH, row + VIEW_CENTRE_HALF_WIDTH),
+        slice(column - VIEW_CENTRE_HALF_WIDTH, column + VIEW_CENTRE_HALF_WIDTH),
+    )
+    return float(np.abs(after[centre] - before[centre]).mean())
+
+
+@pytest.mark.parametrize("finished_agents", ["vanish", "freeze"])
+def test_agent_that_finishes_early_vanishes_or_stays_frozen(finished_agents: str):
+    """
+    Both configs set episodeEnd: all and differ only in finishedAgents. The agents face each other 4m
+    apart, and agent 0 has a goal just behind it, hidden from agent 1 by agent 0's body. Agent 0 collects
+    the goal and so finishes early; agent 1 watches it with its camera and middle ray.
+
+    Agent 1's view from before and after agent 0 finishes is saved under multi_agent_watch/.
+    """
+    behavior, dec, term, env = get_aai_env(
+        FINISHED_AGENTS_CONFIGS[finished_agents], no_graphics=False, use_Camera=True
+    )
+    try:
+        assert len(dec) == 2, f"Expected 2 agents to request decisions, got {len(dec)}"
+        parser = RayCastParser([RayCastObjects.AGENT], TOTAL_RAYS)
+
+        def step(actions) -> None:
+            nonlocal dec, term
+            env.set_actions(behavior, ActionTuple(discrete=np.array(actions, dtype=np.int32)))
+            env.step()
+            dec, term = env.get_steps(behavior)
+            assert len(term) == 0, "The episode ended although agent 1 hasn't finished"
+
+        def agent_1_view() -> np.ndarray:
+            return _camera_image(env.get_obs_dicts(dec.obs)[1])
+
+        def agent_1_middle_ray() -> float:
+            """The reading for an agent on agent 1's middle ray (0 when the ray hits no agent)."""
+            return parser.parse(env.get_obs_dicts(dec.obs)[1]["rays"])[0][MIDDLE_RAY]
+
+        assert agent_1_middle_ray() > 0, "Agent 1's middle ray should hit agent 0 to begin with"
+
+        # Agent 0 reverses into its goal while agent 1 stays still and watches
+        agent_0_reward = 0.0
+        for _ in range(MAX_STEPS):
+            view_before = agent_1_view()
+            step([BACKWARDS, NOTHING])
+            agent_0_reward += dec.reward[0]
+            if agent_0_reward > 0.5:
+                break
+        assert agent_0_reward > 0.5, f"Agent 0 didn't collect its goal within {MAX_STEPS} steps"
+
+        # Agent 0 has finished. It is told to drive forwards for a few steps, but can no longer move.
+        finished_at = _horizontal_positions(env, dec)[0]
+        for _ in range(5):
+            step([FORWARDS, NOTHING])
+        agent_0_moved = np.linalg.norm(_horizontal_positions(env, dec)[0] - finished_at)
+        assert agent_0_moved < 0.1, f"Agent 0 should not move after finishing but moved {agent_0_moved}m"
+
+        view_after = agent_1_view()
+        _save_image(view_before, f"finished_agents_{finished_agents}_before.png")
+        _save_image(view_after, f"finished_agents_{finished_agents}_after.png")
+        change = _centre_change(view_before, view_after)
+        print(f"The centre of agent 1's view changed by {change:.3f}")
+
+        if finished_agents == "vanish":
+            assert agent_1_middle_ray() == 0, "Agent 1's middle ray should pass through where agent 0 vanished"
+            assert change > VANISHED_MIN_CENTRE_CHANGE, (
+                f"Agent 0 should disappear from agent 1's view, but its centre only changed by {change:.3f}"
+            )
+        else:
+            assert agent_1_middle_ray() > 0, "Agent 1's middle ray should still hit the frozen agent 0"
+            assert change < FROZEN_MAX_CENTRE_CHANGE, (
+                f"Agent 0 should stay in agent 1's view, but its centre changed by {change:.3f}"
+            )
     finally:
         env.close()
