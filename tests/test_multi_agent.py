@@ -19,6 +19,7 @@ on it.
 CONFIG = os.path.join(".", "testConfigs", "testMultiAgent.yml")
 ROW_ORDER_CONFIG = os.path.join(".", "testConfigs", "testAgentRowOrder.yml")
 TEAMS_CONFIG = os.path.join(".", "testConfigs", "testAgentTeams.yml")
+END_AGENT_CONFIG = os.path.join(".", "testConfigs", "testMultiAgentEndAgent.yml")
 
 # Spawn points (x, z) from the config. Agent 0 faces +x, agent 1 faces -x, so they face each other.
 AGENT_0_SPAWN = np.array([10.0, 20.0])
@@ -190,4 +191,44 @@ def run_two_agent_test(watch: bool = False) -> None:
     finally:
         if watch:
             time.sleep(3)  # Leave the window up long enough to see the end of the episode
+        env.close()
+
+
+def test_episode_end_agent_index_ends_the_episode_only_when_that_agent_finishes():
+    """The config sets episodeEnd: 1, and each agent has a goal just behind it."""
+    behavior, dec, term, env = get_aai_env(END_AGENT_CONFIG)
+    try:
+        assert len(dec) == 2, f"Expected 2 agents to request decisions, got {len(dec)}"
+
+        def step(actions) -> None:
+            nonlocal dec, term
+            env.set_actions(behavior, ActionTuple(discrete=np.array(actions, dtype=np.int32)))
+            env.step()
+            dec, term = env.get_steps(behavior)
+
+        # 1. Agent 0 reverses into its goal. It finishes, but the episode carries on.
+        rewards = np.zeros(2)
+        for _ in range(MAX_STEPS):
+            step([BACKWARDS, NOTHING])
+            assert len(term) == 0, "The episode ended before agent 1 finished"
+            rewards += dec.reward
+            if rewards[0] > 0.5:
+                break
+        assert rewards[0] > 0.5, f"Agent 0 didn't collect its goal within {MAX_STEPS} steps"
+
+        # 2. Agent 0 is frozen while it waits: it is told to drive forwards but stays where it is
+        frozen_at = _horizontal_positions(env, dec)[0]
+        for _ in range(10):
+            step([FORWARDS, NOTHING])
+            assert len(term) == 0, "The episode ended before agent 1 finished"
+        agent_0_moved = np.linalg.norm(_horizontal_positions(env, dec)[0] - frozen_at)
+        assert agent_0_moved < 0.1, f"Agent 0 should be frozen after finishing but moved {agent_0_moved}m"
+
+        # 3. Agent 1 reverses into its goal, which ends the episode for both agents in the same step
+        for _ in range(MAX_STEPS):
+            step([NOTHING, BACKWARDS])
+            if len(term) > 0:
+                break
+        assert len(term) == 2, f"Both agents' episodes should end when agent 1 finishes, but {len(term)} ended"
+    finally:
         env.close()
