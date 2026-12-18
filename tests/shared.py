@@ -1,4 +1,5 @@
 import os
+import socket
 
 E2E_TEST_PLATFORM = "E2E_TEST_PLATFORM"
 AAI_EXE_PATH = "AAI_EXE_PATH"
@@ -28,6 +29,22 @@ print(f"Using env_path: {env_path}")
 TOTAL_RAYS = 9
 
 
+# The player listens on BASE_PORT + worker_id
+BASE_PORT = 5005
+
+
+def free_worker_id() -> int:
+    """A random worker id whose port nothing else on this machine is listening on."""
+    while True:
+        worker_id = int(np.random.randint(1, 101))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("localhost", BASE_PORT + worker_id))
+            except OSError:
+                continue
+        return worker_id
+
+
 def get_aai_env(
     configuration_file: str,
     no_graphics: bool = True,
@@ -50,7 +67,8 @@ def get_aai_env(
         log_folder=os.path.abspath("."),
         timescale=timescale,
         resolution=512,
-        worker_id=np.random.randint(1, 101),
+        base_port=BASE_PORT,
+        worker_id=free_worker_id(),
     )
     behavior = list(env.behavior_specs.keys())[0]  # Get the first behavior name
     env.step()  # Need to make a first step in order to get an observation.
