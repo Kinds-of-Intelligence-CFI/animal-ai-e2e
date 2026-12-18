@@ -133,7 +133,7 @@ jobs:
         with:
           projectPath: animal-ai-unity
           targetPlatform: ${{ matrix.unity-targetPlatform }}
-          cliVersion: v0.1.71
+          cliVersion: v0.1.77
           # The default (Semantic) versions the build from GITHUB_SHA, which is this repo's
           # commit, not one in animal-ai-unity, so it fails. Test builds don't need a version.
           versioning: None
